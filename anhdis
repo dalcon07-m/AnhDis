@@ -1262,7 +1262,8 @@ def write_parallel_pbs(
     node_cpus = getattr(active, "NODE_CPUS", {}).get(node)
     if node_cpus is not None and workers > int(node_cpus):
         raise ValueError(f"{node} provides {node_cpus} CPUs, fewer than the requested {workers}.")
-    command = ["python3", "-u", f"./{script_name}", "--workers", str(workers), *extra]
+    command = ["python3", "-u", str(Path(__file__).resolve().parent / script_name),
+               "--workers", str(workers), *extra]
     if stage == "a7-pbs":
         command.extend(["--ensemble", ensemble or "both", "--coordinates", coordinates or "scan"])
     if modes:
@@ -1276,7 +1277,7 @@ def write_parallel_pbs(
         f"#PBS -N anhdis_{label}",
         f"#PBS -l nodes={node_request}:ppn={workers}",
         "#PBS -l mem=8gb",
-        "#PBS -l walltime=12:00:00",
+        "#PBS -l walltime=48:00:00",
         "#PBS -S /bin/bash",
         "#PBS -j oe",
         f"#PBS -o {label}_parallel.out",
@@ -1297,6 +1298,7 @@ def write_parallel_pbs(
 
 
 def stage_commands(active, project_root):
+    project_root = Path(__file__).resolve().parent
     python = sys.executable
     workers = str(int(getattr(active, "A1_WORKERS", 1)))
     a7_workers = str(int(getattr(active, "A7_WORKERS", 1)))
@@ -1305,6 +1307,7 @@ def stage_commands(active, project_root):
         "a1-update": [python, "-u", str(project_root / "a1_geometries.py"), "--workers", workers, "--update"],
         "a2": [python, str(project_root / "a2_gaussian_input_generator.py")],
         "a2-update": [python, str(project_root / "a2_gaussian_input_generator.py"), "--update"],
+        "a2-update-pending": [python, str(project_root / "a2_gaussian_input_generator.py"), "--update-pending"],
         "a3-dry": [python, str(project_root / "a3_lanzador.py")],
         "submit": [python, str(project_root / "a3_lanzador.py"), "--submit"],
         "resubmit": [python, str(project_root / "a3_lanzador.py"), "--submit", "--resubmit"],
@@ -1424,6 +1427,16 @@ def run_stage(
         print(f"PBS script generated from the active configuration: {pbs_path.name}")
     else:
         command = list(commands[stage])
+        if stage == "a2-update-pending":
+            scan_root = resolved_project_path(active.SCAN_ROOT, project_root)
+            scan = json.loads((scan_root / "scan_manifest.json").read_text())
+            software = resolved_single_point_software(active, scan)
+            header = resolved_project_path(single_point_header(active, software), project_root)
+            if not header.is_file():
+                raise FileNotFoundError(f"Edit/create the single-point template first: {header}")
+            command.extend(["--header", str(header)])
+            print(f"Using the existing template without automatic regeneration: {header}")
+            print("Queued jobs without result files cannot be detected; remove affected pending jobs before updating.")
         if stage == "a7":
             command.extend(["--ensemble", ensemble_override or "both",
                             "--coordinates", coordinates_override or "scan"])
@@ -1443,7 +1456,7 @@ def run_stage(
     print(f"Stage {stage} finished with exit code {result.returncode}.")
     if result.returncode == 0 and stage in {"a1-update", "a1-update-pbs"}:
         print("After a1 finishes successfully, run: ./anhdis --run a2-update")
-    elif result.returncode == 0 and stage == "a2-update":
+    elif result.returncode == 0 and stage in {"a2-update", "a2-update-pending"}:
         print("Next: ./anhdis --run a3-dry, then submit only the new pending points.")
     return result.returncode
 
@@ -1453,6 +1466,7 @@ STAGE_MENU = (
     ("a1-update", "Safely extend an a1 scan (directly or on a compute node)"),
     ("a2", "Generate Gaussian/ORCA inputs"),
     ("a2-update", "Update inputs after extending an a1 scan"),
+    ("a2-update-pending", "Regenerate pending inputs from the current template; preserve results"),
     ("a3-dry", "Preview single-point submissions"),
     ("submit", "Submit pending single-point calculations"),
     ("resubmit", "Resubmit single-point calculations"),
@@ -1630,7 +1644,7 @@ def interactive_menu(config_path):
 
 
 def main():
-    default_config = Path(__file__).resolve().parent / "config.py"
+    default_config = Path.cwd() / "config.py"
     parser = argparse.ArgumentParser(description="Interactive setup and launcher for AnhDis.")
     parser.add_argument("--config", type=Path, default=default_config)
     action = parser.add_mutually_exclusive_group()
@@ -1659,7 +1673,8 @@ def main():
     args = parser.parse_args()
     config_path = args.config.resolve()
     if not config_path.is_file():
-        raise FileNotFoundError(f"config.py not found: {config_path}")
+        shutil.copy2(Path(__file__).resolve().parent / "config.py", config_path)
+    os.environ["ANHDIS_CONFIG"] = str(config_path)
     print_banner()
     migration_backup = migrate_legacy_config_file(config_path)
     if migration_backup is not None:

@@ -113,6 +113,40 @@ def configured_header(software):
     return Path(value)
 
 
+def successful_log(path, software):
+    """Only a final normal termination in the point's .log protects results."""
+    if not path.is_file():
+        return False
+    text = path.read_text(errors="replace")
+    if software == "gaussian":
+        events = list(re.finditer(
+            r"(?im)^\s*(Normal termination of Gaussian[^\n]*|Error termination[^\n]*)", text,
+        ))
+        return bool(events and events[-1].group(1).lower().startswith("normal termination"))
+    events = list(re.finditer(
+        r"ORCA TERMINATED NORMALLY|ORCA finished by error termination|ORCA TERMINATED ABNORMALLY",
+        text, re.I,
+    ))
+    return bool(events and events[-1].group().upper() == "ORCA TERMINATED NORMALLY")
+
+
+def electronic_signature(text, software):
+    """Compare electronic settings/geometry while ignoring resource and title changes."""
+    if software == "gaussian":
+        lines = text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.lstrip().startswith("#"))
+        end = next(i for i in range(start, len(lines)) if not lines[i].strip())
+        charge = next(i for i in range(end + 1, len(lines))
+                      if re.fullmatch(r"[+-]?\d+\s+[1-9]\d*", lines[i].strip()))
+        links = [line for line in lines[:start]
+                 if not re.match(r"\s*%(?:mem|nprocshared|nproc|chk)\s*=", line, re.I)]
+        return " ".join(links + lines[start:end] + lines[charge:]).lower().split()
+    text = re.sub(r"(?ims)^\s*%pal\b.*?\bend\b", "", text)
+    text = re.sub(r"(?im)^\s*%maxcore\s+\S+", "", text)
+    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    return text.lower().split()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate Gaussian or ORCA inputs for a1 geometries.")
     parser.add_argument("--scan-root", type=Path, default=config.SCAN_ROOT)
@@ -127,10 +161,14 @@ def main():
         "--update", action="store_true",
         help="Add inputs for extended modes while preserving existing input/output identities",
     )
+    parser.add_argument(
+        "--update-pending", action="store_true",
+        help="Regenerate pending/failed inputs; preserve only points with a successful .log. Run after affected jobs leave the queue",
+    )
     args = parser.parse_args()
 
-    if args.force and args.update:
-        raise ValueError("Choose either --force or --update, not both.")
+    if sum((args.force, args.update, args.update_pending)) > 1:
+        raise ValueError("Choose only one of --force, --update or --update-pending.")
 
     root = args.scan_root.resolve()
     scan = read_scan_manifest(root)
@@ -141,7 +179,7 @@ def main():
     software = resolve_single_point_software(args.software, scan)
     header_path = (args.header or configured_header(software)).resolve()
     automatic_header = bool(getattr(config, "AUTO_GENERATE_SINGLE_POINT_HEADER", False))
-    if automatic_header:
+    if automatic_header and args.header is None:
         # Manifests written before ORCA support did not record this field and
         # necessarily came from Gaussian.
         source_software = str(scan.get("opt_freq_software", "gaussian")).strip().lower()
@@ -171,7 +209,7 @@ def main():
 
     manifest_path = root / "input_manifest.json"
     old_manifest = None
-    if args.update:
+    if args.update or args.update_pending:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"--update requires an existing a2 manifest: {manifest_path}")
         old_manifest = json.loads(manifest_path.read_text())
@@ -185,12 +223,16 @@ def main():
                 "Use a new SCAN_ROOT instead of mixing Gaussian and ORCA outputs."
             )
         old_header_hash = old_manifest.get("header_sha256")
-        if old_header_hash != sha256_file(header_path) and set(chosen) != set(scan["selected_modes"]):
+        if not args.update_pending and old_header_hash != sha256_file(header_path) and set(chosen) != set(scan["selected_modes"]):
             raise ValueError(
                 f"The {software.upper()} header changed. Update every mode together or retain the original header."
             )
 
+    old_records = {
+        point["input"]: point for point in (old_manifest or {}).get("points", [])
+    }
     outputs = []
+    failed_results = []
     records = []
     for point in iter_scan_points(root, chosen):
         xyz_path = root / point["xyz"]
@@ -221,13 +263,33 @@ def main():
             )
             result_suffixes = (".log", ".out", ".gbw", ".property.txt")
         result_files = [output.with_suffix(suffix) for suffix in result_suffixes]
+        if args.update_pending and successful_log(output.with_suffix(".log"), software):
+            relative_input = str(output.relative_to(root))
+            old_record = old_records.get(relative_input)
+            if old_record is None or not output.is_file():
+                raise ValueError(f"Cannot preserve results without their original input/manifest record: {output}")
+            if (old_record.get("xyz_sha256") != xyz_digest
+                    or old_record.get("input_sha256") != sha256_file(output)):
+                raise ValueError(f"Input or geometry differs from the saved identity: {output}")
+            if electronic_signature(output.read_text(), software) != electronic_signature(content, software):
+                raise ValueError(
+                    f"Electronic settings or geometry would differ from preserved results: {output}. "
+                    "Use a separate scan directory for a different electronic method."
+                )
+            outputs.append((output, output.read_text(), "preserved"))
+            records.append(dict(old_record))
+            continue
+        if args.update_pending:
+            existing_results = [path for path in result_files if path.exists()]
+            if existing_results:
+                failed_results.append((output, existing_results))
         if args.force and any(path.exists() for path in result_files):
             existing = ", ".join(str(path) for path in result_files if path.exists())
             raise FileExistsError(
                 f"Refusing to replace a {software.upper()} input that already has results. "
                 f"Use a new scan directory after inspecting: {existing}"
             )
-        if output.exists() and not args.force:
+        if output.exists() and not (args.force or args.update_pending):
             if output.read_text() == content:
                 action = "unchanged"
             else:
@@ -259,10 +321,37 @@ def main():
     else:
         selected_for_manifest = list(chosen)
 
-    if manifest_path.exists() and not args.force and not args.update:
+    if manifest_path.exists() and not (args.force or args.update or args.update_pending):
         old = json.loads(manifest_path.read_text())
         if old.get("points") != records or old.get("header_sha256") != sha256_file(header_path):
             raise FileExistsError("Existing input_manifest.json differs; use --force deliberately.")
+    if args.update_pending:
+        # A global method/energy-source manifest must not describe a mixed PES.
+        for point in records:
+            path = root / point["input"]
+            if point["input"] not in old_records or not path.is_file():
+                continue
+            if electronic_signature(path.read_text(), software) != electronic_signature(
+                next((content for output, content, action in outputs
+                      if output == path and action != "preserved"), path.read_text()), software
+            ):
+                # Method changes are safe only if all old points are regenerated.
+                regenerated = {str(output.relative_to(root)) for output, _, action in outputs
+                               if action == "write"}
+                if not set(old_records) <= regenerated:
+                    raise ValueError(
+                        "Electronic settings changed while some existing points are preserved. "
+                        "Use a separate scan directory for a different electronic method."
+                    )
+    # All checks passed. Remove only unsuccessful .log files so a3's normal
+    # submission skips successful points and can submit these points again.
+    # Affected jobs must have left the queue before --update-pending is used.
+    removed_logs = 0
+    for output, paths in failed_results:
+        log = output.with_suffix(".log")
+        if log.is_file():
+            log.unlink()
+            removed_logs += 1
     for output, content, action in outputs:
         if action == "write":
             output.write_text(content)
@@ -282,6 +371,11 @@ def main():
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"a2: {len(records)} {software.upper()} inputs ready in {root}")
     print(f"Electronic energy selected from method: {inferred_energy_source}")
+    if args.update_pending:
+        print(f"a2: preserved {sum(action == 'preserved' for _, _, action in outputs)} points with successful logs; "
+              f"regenerated {sum(action == 'write' for _, _, action in outputs)} pending inputs.")
+    if failed_results:
+        print(f"a2: removed {removed_logs} unsuccessful .log files; other outputs/checkpoints retained; no backups created.")
     print("No calculations were submitted.")
 
 
