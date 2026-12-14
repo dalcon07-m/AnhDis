@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+from time import perf_counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import re
@@ -638,6 +640,92 @@ def multiframe_xyz(symbols, frames):
     return "\n".join(chunks) + "\n"
 
 
+def _elapsed(label, start):
+    now = perf_counter()
+    print(f"a1: {label}: {now - start:.3f} s", flush=True)
+    return now
+
+
+def _reference_worker(r0, definitions, modes, fd):
+    # Sent once per process, including with spawn/forkserver.
+    global _reference
+    _reference = r0, definitions, modes, fd
+
+
+def _reference_block(task):
+    kind, start, stop = task
+    r0, definitions, modes, fd = _reference
+    step = fd / 2 if kind == "fine" else fd
+    block = np.empty((len(definitions), stop - start))
+    for k in range(start, stop):
+        if kind == "mode":
+            plus, minus = r0 + step * modes[k], r0 - step * modes[k]
+        else:
+            plus, minus = r0.copy(), r0.copy()
+            plus.flat[k] += step
+            minus.flat[k] -= step
+        block[:, k - start] = internal_difference(
+            internal_values(plus, definitions), internal_values(minus, definitions),
+            definitions,
+        ) / (2 * step)
+    return kind, start, block
+
+
+def _reference_derivatives(pool, workers, r0, definitions, modes, fd):
+    if not np.isfinite(fd) or fd <= 0 or not np.isfinite(r0).all():
+        raise ValueError("Invalid reference geometry or finite-difference step.")
+    if pool is None:
+        return (wilson_b(r0, definitions, fd), wilson_b(r0, definitions, fd / 2),
+                np.column_stack([
+                    internal_difference(internal_values(r0 + fd * mode, definitions),
+                                        internal_values(r0 - fd * mode, definitions),
+                                        definitions) / (2 * fd) for mode in modes
+                ]))
+    blocks = {}
+    tasks = []
+    for kind, size in (("coarse", r0.size), ("fine", r0.size), ("mode", len(modes))):
+        blocks[kind] = np.empty((len(definitions), size))
+        width = max(1, (size + workers - 1) // workers)
+        tasks.extend((kind, i, min(i + width, size)) for i in range(0, size, width))
+    for kind, start, block in pool.map(_reference_block, tasks):
+        blocks[kind][:, start:start + block.shape[1]] = block
+    return blocks["coarse"], blocks["fine"], blocks["mode"]
+
+
+def _project_modes(j0, tangents, masses, shape):
+    # Same equilibrium mass metric as mass_metric_step, one RHS per mode.
+    inv_mass = np.repeat(1 / np.asarray(masses, float), 3)
+    metric = (j0 * inv_mass[None, :]) @ j0.T
+    try:
+        dual = np.linalg.solve(metric, tangents)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("Singular equilibrium internal-coordinate metric.") from exc
+    return ((j0.T @ dual).T * inv_mass).reshape((-1, *shape))
+
+
+def _validate_local_block(task):
+    start, tangents, projections, mus, cosines, s0, weights, basis, masses, h, options = task
+    r0, definitions, _, _ = _reference
+    rows = []
+    for i, projected in enumerate(projections):
+        try:
+            tangent = tangents[:, i]
+            plus, _, ep, _ = backtransform(
+                h * tangent, r0, definitions, s0, weights, basis, masses,
+                initial=r0 + h * projected, **options,
+            )
+            minus, _, em, _ = backtransform(
+                -h * tangent, r0, definitions, s0, weights, basis, masses,
+                initial=r0 - h * projected, **options,
+            )
+            numerical = (plus - minus) / (2 * h)
+            relative = np.sqrt(np.sum(masses[:, None] * (numerical - projected)**2) / mus[i])
+            rows.append((start + i + 1, cosines[i], relative, ep, em))
+        except Exception as exc:
+            raise RuntimeError(f"Local validation failed for mode {start+i+1}: {exc}") from exc
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate Cartesian or curvilinear AnhDis scans and the coordinate s."
@@ -681,6 +769,8 @@ def main():
         else getattr(config, "A1_COORDINATE_SYSTEM", "curvilinear")
     )
 
+    started = perf_counter()
+    print("a1: reading harmonic reference and internals ...", flush=True)
     opt_freq_software = normalize_opt_freq_software(args.software)
     log_path = args.log.resolve()
     if not log_path.is_file():
@@ -714,138 +804,138 @@ def main():
     validate_printed_internals(definitions, s0, opt_freq_software)
 
     fd = config.INTERNAL_FD_STEP_ANG
-    b_coarse = wilson_b(r0, definitions, fd)
-    b0 = wilson_b(r0, definitions, fd / 2)
-    weights = np.asarray([
-        1.0 / config.INTERNAL_REFERENCE_LENGTH_ANG if item.kind == "R" else 1.0
-        for item in definitions
-    ])
-    scaled_b0 = weights[:, None] * b0
-    u, singular, _ = np.linalg.svd(scaled_b0, full_matrices=False)
-    rank = int(np.sum(singular > config.INTERNAL_RANK_RTOL * singular[0]))
-    expected = vibrational_dof(r0)
-    if rank != expected:
-        raise ValueError(f"Wilson B rank is {rank}; expected {expected}.")
-    basis = u[:, :rank]
-    j0 = basis.T @ scaled_b0
-    equilibrium_singular = np.linalg.svd(j0, compute_uv=False)
-    equilibrium_rank_ratio = float(
-        equilibrium_singular[-1] / equilibrium_singular[0]
-    )
-    flat_modes = modes.reshape(len(modes), -1)
-    primitive_tangents = b0 @ flat_modes.T
-    direct_tangents = np.column_stack([
-        internal_difference(
-            internal_values(r0 + fd * mode, definitions),
-            internal_values(r0 - fd * mode, definitions),
-            definitions,
-        ) / (2 * fd)
-        for mode in modes
-    ])
-    b_step_error = float(np.max(np.abs(weights[:, None] * (b0 - b_coarse))))
-    tangent_error = float(np.max(np.abs(weights[:, None] * (primitive_tangents - direct_tangents))))
-    rigid_error = float(np.max(np.abs(scaled_b0 @ rigid_directions(r0))))
-    span_error = float(np.max(np.abs(scaled_b0 - basis @ j0)))
-    if max(b_step_error, tangent_error, rigid_error, span_error) > 1e-7:
-        raise ValueError("Wilson-B/SVD numerical validation failed.")
-
-    mass_xyz = np.repeat(masses, 3)
-    printed_mode_norms = np.linalg.norm(flat_modes, axis=1)
-    independent_tangents = j0 @ flat_modes.T
-    projected = np.asarray([
-        mass_metric_step(j0, independent_tangents[:, i], masses).reshape(r0.shape)
-        for i in range(len(modes))
-    ])
-    original_mu = np.sum(mass_xyz[None, :] * flat_modes**2, axis=1)
-    projected_mu = np.sum(mass_xyz[None, :] * projected.reshape(len(modes), -1)**2, axis=1)
-    mass_cosines = np.sum(
-        mass_xyz[None, :] * flat_modes * projected.reshape(len(modes), -1), axis=1
-    ) / np.sqrt(original_mu * projected_mu)
-    reference_mass_difference_percent = 100.0 * np.abs(original_mu / reference_rm - 1.0)
-
-    local_rows = []
-    hlocal = config.BACKTRANS_TEST_AMPLITUDE_ANG
-    back_options = dict(
-        step=fd,
-        tolerance=config.BACKTRANS_TOL,
-        max_iterations=config.BACKTRANS_MAX_ITER,
-        cart_step_limit=config.BACKTRANS_CART_STEP_LIMIT_ANG,
-    )
-    if coordinate_system == "curvilinear":
-        for mode_index in range(len(modes)):
-            tangent = independent_tangents[:, mode_index]
-            plus, _, plus_error, _ = backtransform(
-                hlocal * tangent, r0, definitions, s0, weights, basis, masses,
-                initial=r0 + hlocal * projected[mode_index], **back_options,
-            )
-            minus, _, minus_error, _ = backtransform(
-                -hlocal * tangent, r0, definitions, s0, weights, basis, masses,
-                initial=r0 - hlocal * projected[mode_index], **back_options,
-            )
-            numerical = (plus - minus) / (2 * hlocal)
-            relative = np.sqrt(
-                np.sum(masses[:, None] * (numerical - projected[mode_index])**2)
-                / projected_mu[mode_index]
-            )
-            local_rows.append((
-                mode_index + 1, mass_cosines[mode_index], relative,
-                plus_error, minus_error,
-            ))
-        if max(row[2] for row in local_rows) > 2e-5:
-            raise ValueError("Local internal-to-Cartesian tangent validation failed.")
-        maximum_local_tangent_error = float(max(row[2] for row in local_rows))
-    else:
-        # Keep one row per mode for a stable diagnostic file while explicitly
-        # marking curvilinear-only validation quantities as not applicable.
-        local_rows = [
-            (mode_index + 1, mass_cosines[mode_index], np.nan, np.nan, np.nan)
-            for mode_index in range(len(modes))
-        ]
-        maximum_local_tangent_error = None
-
-    validate_mass = (
-        coordinate_system == "curvilinear"
-        and config.VALIDATE_PATH_MASS
-        and not args.skip_mass_validation
-    )
-    tasks = [
-        (
-            mode_number,
-            independent_tangents[:, mode_number - 1],
-            modes[mode_number - 1],
-            r0,
-            definitions,
-            s0,
-            weights,
-            basis,
-            masses,
-            back_options,
-            fd,
-            validate_mass,
-            coordinate_system,
-            equilibrium_rank_ratio,
+    tick = _elapsed("reference input", started)
+    prep_workers = min(args.workers, len(modes))
+    initargs = (r0, definitions, modes, fd)
+    if prep_workers == 1:
+        _reference_worker(*initargs)
+    with (ProcessPoolExecutor(max_workers=prep_workers, initializer=_reference_worker,
+                              initargs=initargs) if prep_workers > 1 else nullcontext()) as pool:
+        print(f"a1: reference derivatives with {prep_workers} worker(s) ...", flush=True)
+        b_coarse, b0, direct_tangents = _reference_derivatives(
+            pool, prep_workers, r0, definitions, modes, fd,
         )
-        for mode_number in chosen
-    ]
-    worker_count = min(args.workers, len(tasks))
-    path_results = []
-    if worker_count == 1:
-        for completed, task in enumerate(tasks, 1):
-            result = reconstruct_mode_path(task)
-            path_results.append(result)
+        tick = _elapsed("Wilson B and direct mode derivatives", tick)
+        weights = np.asarray([
+            1.0 / config.INTERNAL_REFERENCE_LENGTH_ANG if item.kind == "R" else 1.0
+            for item in definitions
+        ])
+        scaled_b0 = weights[:, None] * b0
+        u, singular, _ = np.linalg.svd(scaled_b0, full_matrices=False)
+        rank = int(np.sum(singular > config.INTERNAL_RANK_RTOL * singular[0]))
+        expected = vibrational_dof(r0)
+        if rank != expected:
+            raise ValueError(f"Wilson B rank is {rank}; expected {expected}.")
+        basis = u[:, :rank]
+        j0 = basis.T @ scaled_b0
+        equilibrium_singular = np.linalg.svd(j0, compute_uv=False)
+        equilibrium_rank_ratio = float(
+            equilibrium_singular[-1] / equilibrium_singular[0]
+        )
+        flat_modes = modes.reshape(len(modes), -1)
+        primitive_tangents = b0 @ flat_modes.T
+        b_step_error = float(np.max(np.abs(weights[:, None] * (b0 - b_coarse))))
+        tangent_error = float(np.max(np.abs(weights[:, None] * (primitive_tangents - direct_tangents))))
+        rigid_error = float(np.max(np.abs(scaled_b0 @ rigid_directions(r0))))
+        span_error = float(np.max(np.abs(scaled_b0 - basis @ j0)))
+        if max(b_step_error, tangent_error, rigid_error, span_error) > 1e-7:
+            raise ValueError("Wilson-B/SVD numerical validation failed.")
+
+        mass_xyz = np.repeat(masses, 3)
+        printed_mode_norms = np.linalg.norm(flat_modes, axis=1)
+        independent_tangents = j0 @ flat_modes.T
+        tick = _elapsed("SVD and reference checks", tick)
+        projected = _project_modes(j0, independent_tangents, masses, r0.shape)
+        original_mu = np.sum(mass_xyz[None, :] * flat_modes**2, axis=1)
+        projected_mu = np.sum(mass_xyz[None, :] * projected.reshape(len(modes), -1)**2, axis=1)
+        mass_cosines = np.sum(
+            mass_xyz[None, :] * flat_modes * projected.reshape(len(modes), -1), axis=1
+        ) / np.sqrt(original_mu * projected_mu)
+        reference_mass_difference_percent = 100.0 * np.abs(original_mu / reference_rm - 1.0)
+
+        tick = _elapsed("joint mass projection", tick)
+        local_rows = []
+        hlocal = config.BACKTRANS_TEST_AMPLITUDE_ANG
+        back_options = dict(
+            step=fd,
+            tolerance=config.BACKTRANS_TOL,
+            max_iterations=config.BACKTRANS_MAX_ITER,
+            cart_step_limit=config.BACKTRANS_CART_STEP_LIMIT_ANG,
+        )
+        if coordinate_system == "curvilinear":
+            print(f"a1: validating {len(modes)} local tangents with {prep_workers} worker(s) ...", flush=True)
+            width = max(1, (len(modes) + 3 * prep_workers - 1) // (3 * prep_workers))
+            blocks = []
+            for start in range(0, len(modes), width):
+                slot = slice(start, start + width)
+                blocks.append((start, independent_tangents[:, slot], projected[slot],
+                               projected_mu[slot], mass_cosines[slot], s0, weights, basis,
+                               masses, hlocal, back_options))
+            if pool is None:
+                rows_iter = map(_validate_local_block, blocks)
+            else:
+                checks = [pool.submit(_validate_local_block, block) for block in blocks]
+                rows_iter = (future.result() for future in as_completed(checks))
+            for rows in rows_iter:
+                local_rows.extend(rows)
+                print(f"a1: local validation {len(local_rows)}/{len(modes)}", flush=True)
+            local_rows.sort(key=lambda row: row[0])
+            if max(row[2] for row in local_rows) > 2e-5:
+                raise ValueError("Local internal-to-Cartesian tangent validation failed.")
+            maximum_local_tangent_error = float(max(row[2] for row in local_rows))
+        else:
+            # Keep one row per mode for a stable diagnostic file while explicitly
+            # marking curvilinear-only validation quantities as not applicable.
+            local_rows = [
+                (mode_index + 1, mass_cosines[mode_index], np.nan, np.nan, np.nan)
+                for mode_index in range(len(modes))
+            ]
+            maximum_local_tangent_error = None
+
+        tick = _elapsed("local validation", tick)
+        _elapsed("total preparation", started)
+        validate_mass = (
+            coordinate_system == "curvilinear"
+            and config.VALIDATE_PATH_MASS
+            and not args.skip_mass_validation
+        )
+        tasks = [
+            (
+                mode_number,
+                independent_tangents[:, mode_number - 1],
+                modes[mode_number - 1],
+                r0,
+                definitions,
+                s0,
+                weights,
+                basis,
+                masses,
+                back_options,
+                fd,
+                validate_mass,
+                coordinate_system,
+                equilibrium_rank_ratio,
+            )
+            for mode_number in chosen
+        ]
+        worker_count = min(args.workers, len(tasks))
+        path_results = []
+        if worker_count == 1:
+            for completed, task in enumerate(tasks, 1):
+                result = reconstruct_mode_path(task)
+                path_results.append(result)
+                print(
+                    f"a1: mode {result['mode']} completed "
+                    f"({completed}/{len(tasks)}; workers=1)",
+                    flush=True,
+                )
+        else:
             print(
-                f"a1: mode {result['mode']} completed "
-                f"({completed}/{len(tasks)}; workers=1)",
+                f"a1: reconstructing {len(tasks)} modes with {worker_count} workers ...",
                 flush=True,
             )
-    else:
-        print(
-            f"a1: reconstructing {len(tasks)} modes with {worker_count} workers ...",
-            flush=True,
-        )
-        with ProcessPoolExecutor(max_workers=worker_count) as executor:
             futures = {
-                executor.submit(reconstruct_mode_path, task): task[0]
+                pool.submit(reconstruct_mode_path, task): task[0]
                 for task in tasks
             }
             for completed, future in enumerate(as_completed(futures), 1):
@@ -862,6 +952,7 @@ def main():
                     f"({completed}/{len(tasks)}; workers={worker_count})",
                     flush=True,
                 )
+    tick = _elapsed("path reconstruction and pool shutdown", tick)
     path_results.sort(key=lambda item: int(item["mode"]))
 
     global_max_closure = max(
@@ -1217,6 +1308,7 @@ def main():
             f"s=[{item['s_min_angstrom']:.6f},{item['s_max_angstrom']:.6f}] Ang"
         )
     (out / "a1_report.txt").write_text("\n".join(report) + "\n")
+    _elapsed("final diagnostics and output", tick)
     print("\n".join(report))
     print(f"\nSaved validated {coordinate_system} scans to {out}")
 
